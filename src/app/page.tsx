@@ -1,6 +1,6 @@
 
 'use client';
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { analyzeEngineFrequency, type EngineDiagnosisResult } from '@/lib/analyzeEngine';
 
 export default function Home() {
@@ -9,10 +9,36 @@ export default function Home() {
   const [result, setResult] = useState<EngineDiagnosisResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [isIOS, setIsIOS] = useState(false);
+  
+  // Detect iOS on client side only to avoid hydration mismatch
+  useEffect(() => {
+    setIsIOS(
+      /iPad|iPhone|iPod/.test(navigator.userAgent) || 
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+    );
+  }, []);
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFile = e.target.files?.[0];
     if (selectedFile) {
+      // On iOS, validate that it's an audio file (since we removed accept restriction)
+      if (isIOS) {
+        const fileType = selectedFile.type.toLowerCase();
+        const fileName = selectedFile.name.toLowerCase();
+        const isAudioFile = fileType.startsWith('audio/') || 
+                           fileName.endsWith('.mp3') || 
+                           fileName.endsWith('.wav') || 
+                           fileName.endsWith('.m4a') || 
+                           fileName.endsWith('.aac');
+        
+        if (!isAudioFile) {
+          setError('Please select an audio file (MP3, WAV, or M4A). Video files are not supported on iOS.');
+          if (fileInputRef.current) fileInputRef.current.value = '';
+          return;
+        }
+      }
+      
       setFile(selectedFile);
       setResult(null);
       setError(null);
@@ -25,7 +51,7 @@ export default function Home() {
       if (file.type.startsWith('video/')) {
         const video = document.createElement('video');
         video.preload = 'auto';
-        video.muted = true; // Mute to avoid feedback
+        video.muted = false; // Don't mute - we need audio!
         video.playsInline = true;
         video.crossOrigin = 'anonymous';
         video.style.display = 'none'; // Hide but don't remove from DOM
@@ -46,28 +72,51 @@ export default function Home() {
           if (timeoutId) clearTimeout(timeoutId);
         };
         
-        const processAudio = async () => {
+        const processAudio = () => {
           if (isProcessing || hasResolved) return;
           isProcessing = true;
           
-          try {
-            // Wait for video metadata to be loaded
-            if (video.readyState < 2) {
-              await new Promise<void>((resolveWait) => {
-                const checkReady = () => {
-                  if (video.readyState >= 2) {
-                    video.removeEventListener('loadedmetadata', checkReady);
-                    resolveWait();
-                  }
-                };
-                video.addEventListener('loadedmetadata', checkReady);
-                // Fallback timeout
-                setTimeout(() => {
+          // Wait for video metadata to be loaded, then continue
+          const waitForMetadata = () => {
+            return new Promise<void>((resolveWait) => {
+              if (video.readyState >= 2) {
+                resolveWait();
+                return;
+              }
+              
+              const checkReady = () => {
+                if (video.readyState >= 2) {
                   video.removeEventListener('loadedmetadata', checkReady);
                   resolveWait();
-                }, 5000);
-              });
+                }
+              };
+              video.addEventListener('loadedmetadata', checkReady);
+              // Fallback timeout
+              setTimeout(() => {
+                video.removeEventListener('loadedmetadata', checkReady);
+                resolveWait();
+              }, 5000);
+            });
+          };
+          
+          waitForMetadata().then(() => {
+            try {
+              processAudioContent();
+            } catch (error) {
+              if (!hasResolved) {
+                hasResolved = true;
+                cleanup();
+                reject(error instanceof Error ? error : new Error('Unknown error'));
+              }
             }
+          });
+        };
+        
+        const processAudioContent = () => {
+          try {
+            // Detect iOS
+            const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || 
+                          (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
             
             // Use the video's actual duration, but limit to reasonable length for processing
             const duration = video.duration;
@@ -83,31 +132,285 @@ export default function Home() {
             const maxDuration = 60; // Allow up to 60 seconds for processing
             const processDuration = Math.min(duration, maxDuration);
             
-            // Use standard sample rate
-            const sampleRate = 44100;
-            const numberOfChannels = 1; // mono
+            // Check if video has audio tracks
+            if (video.audioTracks && video.audioTracks.length === 0) {
+              cleanup();
+              reject(new Error('Video does not appear to have audio tracks.'));
+              return;
+            }
             
-            const offlineContext = new OfflineAudioContext(
-              numberOfChannels,
-              processDuration * sampleRate,
-              sampleRate
-            );
+            // On iOS, browser limitations prevent reliable audio extraction from video
+            // iOS doesn't support captureStream() and ScriptProcessorNode is unreliable
+            // Best solution: Ask user to convert video to audio first
+            if (isIOS) {
+              cleanup();
+              reject(new Error(
+                'iOS browsers have limitations that prevent direct audio extraction from video files. ' +
+                'Please convert your video to an audio file (MP3, WAV, or M4A) first, then upload the audio file. ' +
+                'You can use online converters or apps like "Video to MP3" to extract the audio.'
+              ));
+              return;
+            }
             
-            const source = offlineContext.createMediaElementSource(video);
-            source.connect(offlineContext.destination);
+            // Non-iOS: Use ScriptProcessorNode approach
+            // Use AudioContext with ScriptProcessorNode to capture audio samples
+            const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
+            const sampleRate = audioContext.sampleRate; // Use actual sample rate
             
-            // Set timeout to prevent hanging
+            // Create media element source from video
+            let source: MediaElementAudioSourceNode;
+            try {
+              source = audioContext.createMediaElementSource(video);
+            } catch (sourceError) {
+              cleanup();
+              audioContext.close();
+              reject(new Error(`Failed to create audio source from video: ${sourceError instanceof Error ? sourceError.message : 'Unknown error'}`));
+              return;
+            }
+            
+            // Create a ScriptProcessorNode to capture audio samples
+            const bufferSize = 4096;
+            let processor: ScriptProcessorNode;
+            try {
+              processor = audioContext.createScriptProcessor(bufferSize, 1, 1);
+            } catch (processorError) {
+              cleanup();
+              audioContext.close();
+              reject(new Error(`Failed to create audio processor: ${processorError instanceof Error ? processorError.message : 'Unknown error'}`));
+              return;
+            }
+            
+            const audioSamples: Float32Array[] = [];
+            let totalSamples = 0;
+            const maxSamples = Math.floor(processDuration * sampleRate);
+            let lastProcessTime = Date.now();
+            let samplesReceived = 0;
+            let processorConnected = false;
+            let playbackStarted = false;
+            let playbackError: Error | null = null;
+            
+            processor.onaudioprocess = (event) => {
+              samplesReceived++;
+              lastProcessTime = Date.now();
+              
+              if (samplesReceived === 1) {
+                console.log('First audio sample received!', {
+                  inputBufferLength: event.inputBuffer.length,
+                  numberOfChannels: event.inputBuffer.numberOfChannels,
+                  sampleRate: event.inputBuffer.sampleRate,
+                });
+              }
+              
+              if (totalSamples >= maxSamples || hasResolved) {
+                processor.disconnect();
+                return;
+              }
+              
+              const inputData = event.inputBuffer.getChannelData(0);
+              
+              // Check if we're getting actual audio data (not silence)
+              let hasSignal = false;
+              let maxSampleInBuffer = 0;
+              for (let i = 0; i < Math.min(inputData.length, 100); i++) {
+                const abs = Math.abs(inputData[i]);
+                if (abs > maxSampleInBuffer) maxSampleInBuffer = abs;
+                if (abs > 0.0001) {
+                  hasSignal = true;
+                }
+              }
+              
+              if (samplesReceived === 1) {
+                console.log('First buffer analysis:', {
+                  hasSignal,
+                  maxSampleInBuffer,
+                  bufferLength: inputData.length,
+                });
+              }
+              
+              const samplesToTake = Math.min(inputData.length, maxSamples - totalSamples);
+              
+              if (samplesToTake > 0) {
+                const samples = new Float32Array(samplesToTake);
+                samples.set(inputData.subarray(0, samplesToTake));
+                audioSamples.push(samples);
+                totalSamples += samplesToTake;
+              }
+              
+              // Check if we've captured enough
+              if (totalSamples >= maxSamples || video.ended) {
+                processor.disconnect();
+                source.disconnect();
+                
+                if (!hasResolved) {
+                  hasResolved = true;
+                  
+                  // Combine all samples into a single AudioBuffer
+                  const combinedLength = Math.min(totalSamples, maxSamples);
+                  const audioBuffer = audioContext.createBuffer(1, combinedLength, sampleRate);
+                  const channelData = audioBuffer.getChannelData(0);
+                  
+                  let offset = 0;
+                  for (const samples of audioSamples) {
+                    const copyLength = Math.min(samples.length, combinedLength - offset);
+                    if (copyLength > 0) {
+                      channelData.set(samples.subarray(0, copyLength), offset);
+                      offset += copyLength;
+                    }
+                    if (offset >= combinedLength) break;
+                  }
+                  
+                  video.pause();
+                  cleanup();
+                  audioContext.close();
+                  
+                  // Validate the audio buffer
+                  if (!audioBuffer || audioBuffer.length === 0) {
+                    reject(new Error('Extracted audio buffer is empty. The video may not contain audio tracks.'));
+                    return;
+                  }
+                  
+                  // Check if audio has actual signal
+                  let maxSample = 0;
+                  for (let i = 0; i < Math.min(channelData.length, 10000); i += 100) {
+                    const abs = Math.abs(channelData[i]);
+                    if (abs > maxSample) maxSample = abs;
+                  }
+                  
+                  if (maxSample < 0.001) {
+                    reject(new Error('Extracted audio appears to be silent. The video may not have audio tracks.'));
+                    return;
+                  }
+                  
+                  resolve(audioBuffer);
+                }
+              }
+            };
+            
+            // Connect the audio graph (skip on iOS, use MediaRecorder instead)
+            if (!isIOS) {
+              try {
+                source.connect(processor);
+                processor.connect(audioContext.destination);
+                processorConnected = true;
+                console.log('Audio graph connected successfully');
+              } catch (connectError) {
+                cleanup();
+                audioContext.close();
+                reject(new Error(`Failed to connect audio graph: ${connectError instanceof Error ? connectError.message : 'Unknown error'}`));
+                return;
+              }
+            } else {
+              // On iOS, don't use ScriptProcessorNode - go straight to MediaRecorder
+              console.log('Skipping ScriptProcessorNode on iOS, will use MediaRecorder');
+              processorConnected = false; // Mark as not connected since we're not using it
+            }
+            
+            // Set timeout based on video duration (with buffer)
+            const timeoutDuration = Math.max(processDuration * 3000, 10000); // At least 3x video duration, min 10 seconds
             timeoutId = setTimeout(() => {
               if (!hasResolved) {
                 hasResolved = true;
+                processor.disconnect();
+                source.disconnect();
+                video.pause();
                 cleanup();
-                reject(new Error('Audio extraction timed out. The video may be too long or corrupted.'));
+                audioContext.close();
+                
+                // If no samples received, try a fallback method
+                // On iOS, ScriptProcessorNode often doesn't work, so try MediaRecorder first
+                if (samplesReceived === 0 || isIOS) {
+                  console.log('No samples received or iOS detected, trying fallback method...');
+                  
+                  // Fallback: Try using the video's audio track directly via MediaRecorder
+                  try {
+                    // For iOS, try using MediaRecorder with the video element's stream
+                    const stream = (video as any).captureStream ? (video as any).captureStream() : 
+                                  ((video as any).mozCaptureStream ? (video as any).mozCaptureStream() : null);
+                    
+                    if (stream && stream.getAudioTracks().length > 0) {
+                      console.log('Using MediaRecorder fallback method');
+                      const fallbackRecorder = new MediaRecorder(stream);
+                      const fallbackChunks: Blob[] = [];
+                      
+                      fallbackRecorder.ondataavailable = (e) => {
+                        if (e.data.size > 0) fallbackChunks.push(e.data);
+                      };
+                      
+                      fallbackRecorder.onstop = () => {
+                        try {
+                          const blob = new Blob(fallbackChunks, { type: 'audio/webm' });
+                          blob.arrayBuffer().then((arrayBuffer) => {
+                            return audioContext.decodeAudioData(arrayBuffer);
+                          }).then((audioBuffer) => {
+                            if (!hasResolved) {
+                              hasResolved = true;
+                              cleanup();
+                              audioContext.close();
+                              resolve(audioBuffer);
+                            }
+                          }).catch((err) => {
+                            if (!hasResolved) {
+                              hasResolved = true;
+                              cleanup();
+                              audioContext.close();
+                              reject(new Error(`Fallback method also failed: ${err instanceof Error ? err.message : 'Unknown error'}`));
+                            }
+                          });
+                        } catch (err) {
+                          if (!hasResolved) {
+                            hasResolved = true;
+                            cleanup();
+                            audioContext.close();
+                            reject(new Error(`Fallback method also failed: ${err instanceof Error ? err.message : 'Unknown error'}`));
+                          }
+                        }
+                      };
+                      
+                      video.currentTime = 0;
+                      fallbackRecorder.start();
+                      const fallbackPlayPromise = video.play();
+                      if (fallbackPlayPromise !== undefined) {
+                        fallbackPlayPromise.catch((err) => {
+                          console.warn('Fallback video play failed:', err);
+                        });
+                      }
+                      
+                      setTimeout(() => {
+                        if (fallbackRecorder.state !== 'inactive') {
+                          fallbackRecorder.stop();
+                          video.pause();
+                        }
+                      }, processDuration * 1000 + 1000);
+                      
+                      return; // Don't reject yet, wait for fallback
+                    }
+                  } catch (fallbackError) {
+                    console.error('Fallback method failed:', fallbackError);
+                  }
+                  
+                  // If fallback also fails, reject with detailed error
+                  const errorMsg = `Audio extraction failed: No audio samples received after ${(timeoutDuration / 1000).toFixed(1)}s. ` +
+                    `Video playback: ${playbackStarted ? 'started' : 'failed'}, ` +
+                    `Audio graph: ${processorConnected ? 'connected' : 'failed'}, ` +
+                    `Video readyState: ${video.readyState}, ` +
+                    `Video duration: ${video.duration}s. ` +
+                    `The video may not have audio tracks or the browser may require user interaction to play audio.`;
+                  reject(new Error(errorMsg));
+                } else {
+                  const errorMsg = `Audio extraction timed out after ${(timeoutDuration / 1000).toFixed(1)}s. Captured ${totalSamples} samples (expected ${maxSamples}).`;
+                  reject(new Error(errorMsg));
+                }
               }
-            }, 120000); // 120 second timeout for longer videos
+            }, timeoutDuration);
             
-            // Wait for video to be ready to play
-            if (video.readyState < 3) {
-              await new Promise<void>((resolveWait) => {
+            // Wait for video to be ready to play, then start playback
+            const waitForCanPlayAndStart = () => {
+              return new Promise<void>((resolveWait) => {
+                if (video.readyState >= 3) {
+                  resolveWait();
+                  return;
+                }
+                
                 const onCanPlay = () => {
                   video.removeEventListener('canplay', onCanPlay);
                   resolveWait();
@@ -119,55 +422,115 @@ export default function Home() {
                   resolveWait();
                 }, 5000);
               });
-            }
+            };
             
-            // Start playback and rendering
-            video.currentTime = 0;
-            try {
-              await video.play();
-            } catch (playError) {
-              // Some browsers require user interaction, try anyway
-              console.warn('Video play() failed, continuing anyway:', playError);
-            }
+            waitForCanPlayAndStart().then(() => {
+              // Ensure AudioContext is running (some browsers suspend it)
+              if (audioContext.state === 'suspended') {
+                audioContext.resume()
+                  .then(() => {
+                    console.log('AudioContext resumed from suspended state');
+                  })
+                  .catch((resumeError) => {
+                    console.warn('Failed to resume AudioContext:', resumeError);
+                  });
+              }
+              
+              // Start playback
+              video.currentTime = 0;
+              
+              // Start video playback without await
+              const playPromise = video.play();
+              if (playPromise !== undefined) {
+                playPromise
+                  .then(() => {
+                    playbackStarted = true;
+                    console.log('Video playback started successfully', {
+                      videoState: video.readyState,
+                      audioContextState: audioContext.state,
+                      videoPaused: video.paused,
+                      videoMuted: video.muted,
+                      videoVolume: video.volume,
+                      videoHasAudioTracks: video.audioTracks ? video.audioTracks.length : 'unknown',
+                    });
+                    
+                    // Check if audio is actually playing
+                    setTimeout(() => {
+                      if (samplesReceived === 0) {
+                        console.warn('No audio samples received 1 second after playback started', {
+                          videoPaused: video.paused,
+                          videoEnded: video.ended,
+                          videoCurrentTime: video.currentTime,
+                          audioContextState: audioContext.state,
+                        });
+                      }
+                    }, 1000);
+                  })
+                  .catch((playError) => {
+                    playbackError = playError instanceof Error ? playError : new Error(String(playError));
+                    console.warn('Video play() failed:', playError, {
+                      videoState: video.readyState,
+                      audioContextState: audioContext.state,
+                    });
+                    
+                    // Some browsers require user interaction - try to continue anyway
+                    // The ScriptProcessorNode might still receive data
+                    console.log('Continuing despite play() failure - ScriptProcessorNode may still work');
+                  });
+              } else {
+                // If play() returns undefined (older browsers), assume it started
+                playbackStarted = true;
+                console.log('Video play() returned undefined (older browser)');
+              }
+            });
             
-            const audioBuffer = await offlineContext.startRendering();
+            // Monitor progress and stop when done
+            const checkProgress = setInterval(() => {
+              if (hasResolved) {
+                clearInterval(checkProgress);
+                return;
+              }
+              
+              // Check if we're getting samples
+              const timeSinceLastSample = Date.now() - lastProcessTime;
+              if (samplesReceived === 0 && timeSinceLastSample > 2000) {
+                if (playbackStarted) {
+                  console.warn('No audio samples received after 2 seconds despite playback starting');
+                } else {
+                  console.warn('No audio samples received - playback may not have started');
+                }
+              }
+              
+              // Log progress every second
+              if (samplesReceived > 0 && samplesReceived % 10 === 0) {
+                console.log(`Audio extraction progress: ${samplesReceived} buffers, ${totalSamples}/${maxSamples} samples (${((totalSamples / maxSamples) * 100).toFixed(1)}%)`);
+              }
+              
+              // Stop if video ended or reached duration
+              if (video.ended || video.currentTime >= processDuration) {
+                clearInterval(checkProgress);
+                if (totalSamples >= maxSamples || video.ended) {
+                  // Trigger completion
+                  processor.disconnect();
+                  source.disconnect();
+                  video.pause();
+                }
+              }
+            }, 100);
             
-            if (hasResolved) return; // Already resolved/rejected
+            video.onended = () => {
+              clearInterval(checkProgress);
+              processor.disconnect();
+              source.disconnect();
+            };
             
-            hasResolved = true;
-            cleanup();
-            
-            // Validate the audio buffer
-            if (!audioBuffer || audioBuffer.length === 0) {
-              reject(new Error('Extracted audio buffer is empty. The video may not contain audio tracks.'));
-              return;
-            }
-            
-            // Check if audio has actual signal - use a more efficient method
-            const channelData = audioBuffer.getChannelData(0);
-            let maxSample = 0;
-            for (let i = 0; i < Math.min(channelData.length, 10000); i += 100) {
-              const abs = Math.abs(channelData[i]);
-              if (abs > maxSample) maxSample = abs;
-            }
-            
-            if (maxSample < 0.001) {
-              reject(new Error('Extracted audio appears to be silent. The video may not have audio tracks.'));
-              return;
-            }
-            
-            // If we processed less than the full duration, inform user but still use what we have
-            if (duration > maxDuration) {
-              console.warn(`Video is ${duration.toFixed(1)}s long. Processed first ${maxDuration}s.`);
-            }
-            
-            resolve(audioBuffer);
-          } catch (offlineError) {
+          } catch (mediaError) {
             if (hasResolved) return;
             hasResolved = true;
             cleanup();
-            console.error('OfflineAudioContext error:', offlineError);
-            reject(new Error(`Failed to extract audio: ${offlineError instanceof Error ? offlineError.message : 'Unknown error'}`));
+            if (audioContext) audioContext.close();
+            console.error('Media extraction error:', mediaError);
+            reject(new Error(`Failed to extract audio: ${mediaError instanceof Error ? mediaError.message : 'Unknown error'}`));
           }
         };
         
@@ -294,7 +657,7 @@ export default function Home() {
             <input
               ref={fileInputRef}
               type="file"
-              accept="video/*,audio/*"
+              accept={isIOS ? "" : "video/*,audio/*"}
               onChange={handleFileSelect}
               className="hidden"
             />
@@ -320,8 +683,15 @@ export default function Home() {
             ) : (
               <div className="text-center">
                 <p className="text-zinc-500 dark:text-zinc-400 mb-4">
-                  Click to upload a 5-second video or audio file
+                  {isIOS 
+                    ? 'Click to upload an audio file (MP3, WAV, or M4A)'
+                    : 'Click to upload a 5-second video or audio file'}
                 </p>
+                {isIOS && (
+                  <p className="text-zinc-400 dark:text-zinc-500 text-xs mb-3">
+                    In the file picker, you can navigate to different locations like Downloads, Chrome, or Files
+                  </p>
+                )}
                 <button
                   onClick={() => fileInputRef.current?.click()}
                   className="px-4 py-2 text-sm text-blue-600 dark:text-blue-400 border border-blue-600 dark:border-blue-400 rounded hover:bg-blue-50 dark:hover:bg-blue-950/20 transition-colors"

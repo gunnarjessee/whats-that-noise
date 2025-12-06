@@ -213,70 +213,239 @@ export function analyzeEngineFrequency(audioBuffer: AudioBuffer): EngineDiagnosi
     }
   }
   
-  // Find fundamental frequency (strongest below 200 Hz for RPM estimation)
-  // Skip DC component (bin 0)
-  let maxMag = 0;
-  let fundamentalBin = 0;
+  // Find fundamental frequency for RPM estimation
+  // The issue: harmonics are often stronger than the fundamental
+  // Solution: Find the LOWEST frequency that has strong harmonics
+  // A true fundamental will be the lowest frequency with harmonics at 2x, 3x, etc.
   
-  // Look in the range 5-200 Hz (typical engine fundamental range)
-  const minFreqHz = 5;  // ~300 RPM minimum
-  const maxFreqHz = 200; // ~12000 RPM maximum
+  // Look in the range 5-50 Hz for the fundamental (300-3000 RPM)
+  // For most engines, idle is 600-1200 RPM (10-20 Hz), running is 1500-3000 RPM (25-50 Hz)
+  const minFreqHz = 5;   // ~300 RPM minimum
+  const maxFreqHz = 50;   // ~3000 RPM maximum for fundamental (higher = likely harmonic)
   const minBin = Math.max(1, Math.floor(minFreqHz * fftSize / sampleRate));
   const maxBin = Math.min(aggregatedMagnitudes.length - 1, Math.floor(maxFreqHz * fftSize / sampleRate));
   
-  // If overallMaxMag is very small, we might need to scale our search
-  // But first, try the normal search
+  // Find candidates: frequencies that have harmonics
+  // We'll score them, but strongly prefer LOWER frequencies
+  interface Candidate {
+    bin: number;
+    freq: number;
+    mag: number;
+    harmonicCount: number;
+    harmonicStrength: number;
+    score: number;
+  }
+  
+  const candidates: Candidate[] = [];
+  
+  // Check each frequency in the fundamental range
   for (let i = minBin; i <= maxBin; i++) {
-    if (aggregatedMagnitudes[i] > maxMag) {
-      maxMag = aggregatedMagnitudes[i];
-      fundamentalBin = i;
+    const candidateFreq = binToHz(i);
+    const candidateMag = aggregatedMagnitudes[i];
+    
+    // Skip very weak signals
+    if (candidateMag < overallMaxMag * 0.05) continue;
+    
+    // Check for harmonics at 2x, 3x, 4x, 5x, 6x
+    let harmonicCount = 0;
+    let harmonicStrength = 0;
+    let hasStrongHarmonics = false;
+    
+    for (let harmonic = 2; harmonic <= 6; harmonic++) {
+      const harmonicFreq = candidateFreq * harmonic;
+      if (harmonicFreq > 500) break; // Don't check beyond 500 Hz
+      
+      const harmonicBin = hzToBin(harmonicFreq);
+      if (harmonicBin < aggregatedMagnitudes.length) {
+        const harmonicMag = aggregatedMagnitudes[harmonicBin];
+        // Harmonic should be significant
+        if (harmonicMag > candidateMag * 0.2) {
+          harmonicStrength += harmonicMag;
+          harmonicCount++;
+          // If harmonic is stronger than candidate, candidate might be a subharmonic
+          if (harmonicMag > candidateMag * 1.5) {
+            hasStrongHarmonics = true;
+          }
+        }
+      }
+    }
+    
+    // Only consider candidates that have at least 2 harmonics
+    // This helps filter out noise
+    if (harmonicCount >= 2) {
+      // Score: favor lower frequencies heavily, and candidates with strong harmonics
+      // Lower frequency gets massive bonus (divide by freq^2)
+      const frequencyBonus = 1000 / (candidateFreq * candidateFreq);
+      const harmonicBonus = harmonicStrength * 0.3;
+      const countBonus = harmonicCount * 10;
+      
+      const score = candidateMag * 0.1 + frequencyBonus + harmonicBonus + countBonus;
+      
+      candidates.push({
+        bin: i,
+        freq: candidateFreq,
+        mag: candidateMag,
+        harmonicCount,
+        harmonicStrength,
+        score
+      });
     }
   }
   
-  // If we found nothing but overallMaxMag exists, the signal might be very weak
-  // Try using the overall max if it's in a reasonable frequency range
-  if (maxMag === 0 && overallMaxMag > 0) {
-    const overallFreq = binToHz(overallMaxBin);
-    // Accept if it's in a wider range (up to 500 Hz, might be a harmonic)
-    if (overallFreq >= 5 && overallFreq <= 500) {
-      maxMag = overallMaxMag;
-      fundamentalBin = overallMaxBin;
-      console.log('Using overall max as fallback:', { overallFreq, overallMaxBin });
+  // Sort by score (highest first), but if scores are close, prefer lower frequency
+  candidates.sort((a, b) => {
+    const scoreDiff = b.score - a.score;
+    // If scores are within 20%, prefer lower frequency
+    if (Math.abs(scoreDiff) < b.score * 0.2) {
+      return a.freq - b.freq; // Lower frequency wins
     }
-  }
+    return scoreDiff;
+  });
   
-  // If no significant peak found in the expected range, but we have signal, 
-  // try to find the fundamental by looking for harmonics
-  if (maxMag < overallMaxMag * 0.1 && overallMaxMag > 0.0001) {
-    // The peak might be a harmonic, try to find the fundamental
-    // Check if the overall max is a harmonic (2x, 3x, 4x of a lower frequency)
-    const overallMaxFreq = binToHz(overallMaxBin);
-    if (overallMaxFreq > 20 && overallMaxFreq <= 500) {
-      // Try dividing by 2, 3, 4 to find potential fundamental
-      for (let divisor = 2; divisor <= 4; divisor++) {
-        const candidateFreq = overallMaxFreq / divisor;
-        if (candidateFreq >= 5 && candidateFreq <= 200) {
-          const candidateBin = hzToBin(candidateFreq);
-          if (candidateBin < aggregatedMagnitudes.length && aggregatedMagnitudes[candidateBin] > maxMag * 0.5) {
-            maxMag = aggregatedMagnitudes[candidateBin];
-            fundamentalBin = candidateBin;
+  // Take the best candidate, but check if it's actually a harmonic of a lower frequency
+  let fundamentalBin = 0;
+  let fundamentalHz = 0;
+  
+  if (candidates.length > 0) {
+    let bestCandidate = candidates[0];
+    
+    // Check if the best candidate is a multiple of a lower candidate
+    // If so, prefer the lower one (it's the true fundamental)
+    for (let i = 1; i < candidates.length; i++) {
+      const lowerCandidate = candidates[i];
+      
+      // Check if bestCandidate is a multiple of lowerCandidate (2x, 3x, 4x, etc.)
+      for (let multiplier = 2; multiplier <= 6; multiplier++) {
+        const expectedFreq = lowerCandidate.freq * multiplier;
+        const freqDiff = Math.abs(bestCandidate.freq - expectedFreq);
+        const tolerance = bestCandidate.freq * 0.05; // 5% tolerance
+        
+        if (freqDiff < tolerance) {
+          // bestCandidate is a harmonic of lowerCandidate
+          // Prefer the lower one if it has decent magnitude
+          if (lowerCandidate.mag > bestCandidate.mag * 0.3) {
+            bestCandidate = lowerCandidate;
+            console.log(`Preferring lower frequency ${lowerCandidate.freq}Hz over harmonic ${bestCandidate.freq}Hz`);
             break;
           }
         }
       }
     }
     
-    // If still nothing, use the overall max if it's in a reasonable range
-    if (maxMag < overallMaxMag * 0.1) {
+    fundamentalBin = bestCandidate.bin;
+    fundamentalHz = bestCandidate.freq;
+    
+    // Additional validation: if the best candidate has harmonics that are much stronger,
+    // check if those harmonics might be the actual fundamental
+    for (let harmonic = 2; harmonic <= 4; harmonic++) {
+      const harmonicFreq = bestCandidate.freq * harmonic;
+      const harmonicBin = hzToBin(harmonicFreq);
+      if (harmonicBin < aggregatedMagnitudes.length) {
+        const harmonicMag = aggregatedMagnitudes[harmonicBin];
+        // If harmonic is 3x+ stronger, it might be the real fundamental
+        if (harmonicMag > bestCandidate.mag * 3) {
+          // Check if this harmonic has its own harmonics
+          let subHarmonicCount = 0;
+          for (let subHarm = 2; subHarm <= 3; subHarm++) {
+            const subHarmFreq = harmonicFreq * subHarm;
+            const subHarmBin = hzToBin(subHarmFreq);
+            if (subHarmBin < aggregatedMagnitudes.length) {
+              if (aggregatedMagnitudes[subHarmBin] > harmonicMag * 0.2) {
+                subHarmonicCount++;
+              }
+            }
+          }
+          // If the harmonic has its own harmonics, it's likely the fundamental
+          if (subHarmonicCount >= 1) {
+            // But only if it's in our acceptable range
+            if (harmonicFreq >= 5 && harmonicFreq <= 50) {
+              fundamentalBin = harmonicBin;
+              fundamentalHz = harmonicFreq;
+              console.log(`Switched to harmonic as fundamental: ${harmonicFreq}Hz (was ${bestCandidate.freq}Hz)`);
+            }
+          }
+        }
+      }
+    }
+  }
+  
+  // Fallback: If no good candidate found, use the strongest peak in the range
+  if (fundamentalBin === 0 || candidates.length === 0) {
+    let maxMagFallback = 0;
+    for (let i = minBin; i <= maxBin; i++) {
+      if (aggregatedMagnitudes[i] > maxMagFallback) {
+        maxMagFallback = aggregatedMagnitudes[i];
+        fundamentalBin = i;
+        fundamentalHz = binToHz(i);
+      }
+    }
+    
+    // If still nothing, check if overall max might be a harmonic
+    if (maxMagFallback === 0 && overallMaxMag > 0) {
       const overallFreq = binToHz(overallMaxBin);
-      if (overallFreq >= 5 && overallFreq <= 200) {
-        maxMag = overallMaxMag;
-        fundamentalBin = overallMaxBin;
+      // If overall max is high frequency, try dividing to find fundamental
+      if (overallFreq > 50 && overallFreq <= 500) {
+        for (let divisor = 2; divisor <= 6; divisor++) {
+          const candidateFreq = overallFreq / divisor;
+          if (candidateFreq >= 5 && candidateFreq <= 100) {
+            const candidateBin = hzToBin(candidateFreq);
+            if (candidateBin < aggregatedMagnitudes.length) {
+              const candidateMag = aggregatedMagnitudes[candidateBin];
+              if (candidateMag > overallMaxMag * 0.2) {
+                fundamentalBin = candidateBin;
+                fundamentalHz = candidateFreq;
+                maxMagFallback = candidateMag;
+                console.log(`Found fundamental by dividing harmonic: ${overallFreq}Hz / ${divisor} = ${candidateFreq}Hz`);
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  
+  // Store maxMag for use in other parts of the code
+  const maxMag = aggregatedMagnitudes[fundamentalBin] || 0;
+
+  // Final validation: if the detected frequency is above 30 Hz, check if it might be a harmonic
+  // Divide by 2, 3, 4, 5, 6 to see if a lower frequency exists with good magnitude
+  if (fundamentalHz > 30) {
+    let bestLowerFreq = fundamentalHz;
+    let bestLowerMag = aggregatedMagnitudes[fundamentalBin];
+    
+    for (let divisor = 2; divisor <= 6; divisor++) {
+      const candidateFreq = fundamentalHz / divisor;
+      if (candidateFreq >= 5 && candidateFreq <= 30) {
+        const candidateBin = hzToBin(candidateFreq);
+        if (candidateBin < aggregatedMagnitudes.length) {
+          const candidateMag = aggregatedMagnitudes[candidateBin];
+          // If the lower frequency has decent magnitude (at least 30% of the higher one)
+          // and has harmonics, prefer it
+          if (candidateMag > bestLowerMag * 0.3) {
+            // Check if it has harmonics
+            let hasHarmonics = false;
+            for (let h = 2; h <= 3; h++) {
+              const hFreq = candidateFreq * h;
+              const hBin = hzToBin(hFreq);
+              if (hBin < aggregatedMagnitudes.length && aggregatedMagnitudes[hBin] > candidateMag * 0.2) {
+                hasHarmonics = true;
+                break;
+              }
+            }
+            if (hasHarmonics) {
+              bestLowerFreq = candidateFreq;
+              bestLowerMag = candidateMag;
+              fundamentalBin = candidateBin;
+              fundamentalHz = candidateFreq;
+              console.log(`Corrected fundamental from ${fundamentalHz * divisor}Hz to ${candidateFreq}Hz (divisor: ${divisor})`);
+            }
+          }
+        }
       }
     }
   }
 
-  const fundamentalHz = binToHz(fundamentalBin);
   const estimatedRPM = Math.round(fundamentalHz * 60);
   
   // Debug logging - comprehensive analysis
